@@ -8,7 +8,7 @@ const ACCOUNT_URL = "https://ihl3rckvuaz5qehskeh2btpvhu0yxfeh.lambda-url.us-east
 
 // Cognito user pool settings (Cognito console -> User pools -> App clients)
 const COGNITO_REGION = "us-east-1";
-const COGNITO_CLIENT_ID = "PASTE_YOUR_APP_CLIENT_ID_HERE";
+const COGNITO_CLIENT_ID = "5pv72ombm74c37snu4dc13ss09";
 
 // Key the logged-in user is saved under in the browser
 const USER_KEY = "user";
