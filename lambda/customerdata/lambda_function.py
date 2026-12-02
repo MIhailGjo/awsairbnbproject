@@ -1,6 +1,9 @@
 # customerdata: log in and create accounts using the Aurora "users" table.
-# The web page POSTs JSON like {"action": "login", "email": "..."} and gets
-# the user's info back: user_id, name, email, home_city, member_since,
+# The web page POSTs JSON like {"action": "login", "token": "..."} and gets
+# the user's info back. The token comes from Cognito after the user typed the
+# right password; we ask Cognito whose token it is, so nobody can pretend
+# to be someone else just by typing their email.
+# It sends back: user_id, name, email, home_city, member_since,
 # plus "airbnbs": the Airbnbs they added.
 # "add_airbnb" reserves a searched Airbnb for the user (Aurora user_airbnbs table)
 # and marks the property in DynamoDB as reserved; only one user can have it.
@@ -28,6 +31,10 @@ AIRBNB_COLUMNS = "address, formatted_address, price_per_night, beds, baths, adde
 
 # DynamoDB table with the searched properties (same one the search Lambda uses)
 properties = boto3.resource("dynamodb").Table(os.environ.get("PROPERTIES_TABLE", "airbnb-properties"))
+
+# Cognito user pool that the website logs into (e.g. us-east-1_AbC123xyz)
+USER_POOL_ID = os.environ["USER_POOL_ID"]
+cognito = boto3.client("cognito-idp")
 
 rds = boto3.client("rds")
 _conn = None  # reused between calls while the Lambda stays warm
@@ -86,15 +93,58 @@ def handle(event):
     path = (event.get("rawPath") or event.get("path") or "").rstrip("/").lower()
     action = (body.get("action") or path.rsplit("/", 1)[-1]).lower()
 
+    if action not in ("signup", "register", "login", "add_airbnb", "remove_airbnb"):
+        return response(400, {"error": 'Unknown action. Use "signup", "login", "add_airbnb" or "remove_airbnb".'})
+
+    # every action needs a good Cognito token
+    me = who_is(body.get("token"))
+    if me is None:
+        return response(401, {"error": "Please log in again"})
+
     if action in ("signup", "register"):
-        return signup(body)
+        return signup(body, me)
     if action == "login":
-        return login(body)
+        return login(me)
     if action == "add_airbnb":
-        return add_airbnb(body)
-    if action == "remove_airbnb":
-        return remove_airbnb(body)
-    return response(400, {"error": 'Unknown action. Use "signup", "login", "add_airbnb" or "remove_airbnb".'})
+        return add_airbnb(body, me)
+    return remove_airbnb(body, me)
+
+
+def jwt_claims(token):
+    """Read what's inside a token (the middle part, base64 JSON). Doesn't check it."""
+    part = token.split(".")[1]
+    part += "=" * (-len(part) % 4)  # base64 needs padding back
+    return json.loads(base64.urlsafe_b64decode(part))
+
+
+def who_is(token):
+    """Ask Cognito who this access token belongs to.
+
+    Returns {"email": ..., "name": ...}, or None if the token is missing,
+    expired, fake, or from some other user pool.
+    """
+    if not token:
+        return None
+    try:
+        res = cognito.get_user(AccessToken=token)  # Cognito checks the token here
+        claims = jwt_claims(token)
+    except (ClientError, ValueError, IndexError) as err:
+        print("bad token:", err)
+        return None
+
+    # GetUser works for tokens from ANY user pool, so make sure it's ours
+    if claims.get("iss", "").rsplit("/", 1)[-1] != USER_POOL_ID:
+        return None
+
+    attrs = {a["Name"]: a["Value"] for a in res["UserAttributes"]}
+    if attrs.get("email_verified") != "true" or not attrs.get("email"):
+        return None
+    return {"email": attrs["email"].lower(), "name": attrs.get("name", "")}
+
+
+def find_user(email):
+    rows = query(f"SELECT {USER_COLUMNS} FROM users WHERE lower(email) = :email LIMIT 1", email=email)
+    return rows[0] if rows else None
 
 
 def user_airbnbs(user_id):
@@ -105,36 +155,32 @@ def user_airbnbs(user_id):
     )
 
 
-def login(body):
-    """Look up a user by email and return their info and their Airbnbs."""
-    email = (body.get("email") or "").strip().lower()
-    if not email:
-        return response(400, {"error": "email is required"})
-
-    rows = query(f"SELECT {USER_COLUMNS} FROM users WHERE lower(email) = :email LIMIT 1", email=email)
-    if not rows:
-        return response(404, {"error": "No account with that email"})
-    user = rows[0]
+def login(me):
+    """Look up the logged in user and return their info and their Airbnbs.
+    If the users table doesn't have them yet (signup got cut off) make the row now."""
+    user = find_user(me["email"])
+    if user is None:
+        return signup({}, me)
     user["airbnbs"] = user_airbnbs(user["user_id"])
     return response(200, user)
 
 
-def add_airbnb(body):
-    """Save a searched Airbnb to a user, in Aurora and in DynamoDB.
+def add_airbnb(body, me):
+    """Save a searched Airbnb to the logged in user, in Aurora and in DynamoDB.
 
-    body = {"user_id": 1, "address": "123 main st"}  (address = the DynamoDB key)
+    body = {"token": "...", "address": "123 main st"}  (address = the DynamoDB key)
     Returns the user's updated list of Airbnbs.
     """
-    user_id = body.get("user_id")
     address = (body.get("address") or "").strip().lower()
-    if not isinstance(user_id, int) or not address:
-        return response(400, {"error": "user_id and address are required"})
+    if not address:
+        return response(400, {"error": "address is required"})
 
-    # 1. the user must exist
-    users = query("SELECT email FROM users WHERE user_id = :id", id=user_id)
-    if not users:
+    # 1. the user must exist (who they are comes from the token, not the page)
+    user = find_user(me["email"])
+    if user is None:
         return response(404, {"error": "No such user"})
-    email = users[0]["email"]
+    user_id = user["user_id"]
+    email = user["email"]
 
     # 2. get the property's details from DynamoDB (not from the page, so they can't be faked)
     prop = properties.get_item(Key={"address": address}).get("Item")
@@ -172,20 +218,20 @@ def add_airbnb(body):
     return response(200, {"airbnbs": user_airbnbs(user_id)})
 
 
-def remove_airbnb(body):
-    """Unreserve: take an Airbnb off a user, in Aurora and in DynamoDB.
+def remove_airbnb(body, me):
+    """Unreserve: take an Airbnb off the logged in user, in Aurora and in DynamoDB.
 
-    body = {"user_id": 1, "address": "123 main st"}
+    body = {"token": "...", "address": "123 main st"}
     Returns the user's updated list of Airbnbs.
     """
-    user_id = body.get("user_id")
     address = (body.get("address") or "").strip().lower()
-    if not isinstance(user_id, int) or not address:
-        return response(400, {"error": "user_id and address are required"})
+    if not address:
+        return response(400, {"error": "address is required"})
 
-    users = query("SELECT email FROM users WHERE user_id = :id", id=user_id)
-    if not users:
+    user = find_user(me["email"])
+    if not user:
         return response(404, {"error": "No such user"})
+    user_id = user["user_id"]
 
     # 1. remove it from the user in Aurora
     removed = query(
@@ -199,30 +245,33 @@ def remove_airbnb(body):
     properties.update_item(
         Key={"address": address},
         UpdateExpression="DELETE addedBy :user",
-        ExpressionAttributeValues={":user": {users[0]["email"]}},
+        ExpressionAttributeValues={":user": {user["email"]}},
     )
 
     return response(200, {"airbnbs": user_airbnbs(user_id)})
 
 
-def signup(body):
-    """Create a user (name, email, home city) and return their info."""
-    name = (body.get("name") or "").strip()
-    email = (body.get("email") or "").strip().lower()
+def signup(body, me):
+    """Create the users row for a new Cognito account and return their info.
+    The email always comes from Cognito; name falls back to the one saved in Cognito."""
+    email = me["email"]
+    name = (body.get("name") or "").strip() or me["name"]
     home_city = (body.get("home_city") or "").strip() or None
-    if not name or not email:
-        return response(400, {"error": "name and email are required"})
 
-    # emails must be unique
-    if query("SELECT 1 FROM users WHERE lower(email) = :email", email=email):
-        return response(409, {"error": "An account with that email already exists"})
+    # already in the table (e.g. an account from before passwords were added): just log in
+    existing = find_user(email)
+    if existing:
+        existing["airbnbs"] = user_airbnbs(existing["user_id"])
+        return response(200, existing)
 
     rows = query(
         f"INSERT INTO users (name, email, home_city, member_since) "
         f"VALUES (:name, :email, :home_city, CURRENT_DATE) RETURNING {USER_COLUMNS}",
         name=name, email=email, home_city=home_city,
     )
-    return response(201, rows[0])
+    user = rows[0]
+    user["airbnbs"] = []
+    return response(201, user)
 
 
 def parse_body(event):

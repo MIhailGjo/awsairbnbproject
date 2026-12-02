@@ -32,11 +32,15 @@
       <button type="button" class="tab" data-tab="signup">Create account</button>
     </div>
 
-    <!-- Log in: just the email -->
+    <!-- Log in: email + password (checked by Cognito) -->
     <form id="loginForm">
       <div class="field">
         <label for="loginEmail">Email</label>
         <input id="loginEmail" type="email" autocomplete="email" required>
+      </div>
+      <div class="field">
+        <label for="loginPassword">Password</label>
+        <input id="loginPassword" type="password" autocomplete="current-password" required>
       </div>
       <button type="submit" class="save">Log in</button>
     </form>
@@ -55,7 +59,23 @@
         <label for="signupCity">Home city</label>
         <input id="signupCity" type="text" placeholder="City, State">
       </div>
+      <div class="field">
+        <label for="signupPassword">Password</label>
+        <input id="signupPassword" type="password" autocomplete="new-password" minlength="8" required>
+        <small class="hint">At least 8 characters, with a number, a symbol, an uppercase and a lowercase letter</small>
+      </div>
       <button type="submit" class="save">Create account</button>
+    </form>
+
+    <!-- Step 2 of creating an account: the code Cognito emails you -->
+    <form id="confirmForm" hidden>
+      <p>We sent a code to <strong id="confirmEmail"></strong>. Enter it to finish.</p>
+      <div class="field">
+        <label for="confirmCode">Code</label>
+        <input id="confirmCode" inputmode="numeric" autocomplete="one-time-code" required>
+      </div>
+      <button type="submit" class="save">Confirm</button>
+      <button type="button" class="link-btn" id="resendBtn">Send a new code</button>
     </form>
 
     <!-- Errors like "No account with that email" -->
@@ -91,7 +111,7 @@
   </section>
 
   <!-- Version number: bump this when you release changes -->
-  <footer class="version">v1.0.9</footer>
+  <footer class="version">v1.1.0</footer>
 
 </body>
 </html>

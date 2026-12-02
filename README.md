@@ -6,13 +6,13 @@ https://github.com/user-attachments/assets/339b3b0a-4951-4d0e-b65f-bc72d6aeb556
 
 A small Airbnb-style site built on AWS. You can search an address to see rental info for it, create an account or log in, and reserve properties.
 
-> **Class project / demo only.** Login uses just an email address, with no password, so anyone who knows an email can log in as that user. Don't store real personal data in it.
+> **Class project / demo only.** Don't store real personal data in it.
 
 ## Features
 
 - **Address search:** returns price per night, beds and baths for an address. New addresses are looked up with a real map API ([Photon](https://photon.komoot.io), built on OpenStreetMap). The address details (street, city, state, zip, country, coordinates) are saved, and repeat searches come from the database.
 - **Suggestions while typing:** shows up to 5 saved addresses that match what you've typed (in cyan), plus up to 5 real addresses from the map API (in green), with places near Washington, DC listed first.
-- **Accounts:** create an account (name, email, home city) or log in with your email. Your profile is loaded from the database.
+- **Accounts with passwords (Amazon Cognito):** create an account with a password, confirm it with the code Cognito emails you, then log in with email + password. Cognito stores and checks the passwords; our Lambda only gets a token and asks Cognito who it belongs to. Your profile is loaded from the database.
 - **Reservations:** reserve a property from the search results. A property can be reserved by only one user at a time, and you can unreserve it from your profile.
 
 ## How it's built
@@ -20,6 +20,7 @@ A small Airbnb-style site built on AWS. You can search an address to see rental 
 
 
 - **Frontend:** plain HTML, CSS and JavaScript, with no build step.
+- **Login:** an Amazon Cognito user pool. The page calls Cognito's API directly (no library, no build step).
 - **Backend:** two Python Lambda functions, each called through its own function URL.
 - **Databases:**
   - DynamoDB for properties and the search log, on provisioned capacity sized to stay within the free tier
@@ -32,7 +33,7 @@ A small Airbnb-style site built on AWS. You can search an address to see rental 
 | `index.html` | The page: search bar, results, log in / create account, profile |
 | `styles.css` | All styling |
 | `searchbar.js` | Search, typing suggestions, showing results |
-| `account.js` | Log in, create account, profile card, reserve / unreserve, log out |
+| `account.js` | Cognito sign up / email code / log in, profile card, reserve / unreserve, log out |
 | `lambda/airbnb-search/` | Search Lambda (DynamoDB) |
 | `lambda/customerdata/` | Accounts and reservations Lambda (Aurora + DynamoDB) |
 | `schema.sql` | Tables in the Aurora database |
@@ -47,16 +48,28 @@ A small Airbnb-style site built on AWS. You can search an address to see rental 
 | `?address=123 Main St` | `{ formattedAddress, pricePerNight, beds, baths, cached, reserved, ... }` |
 | `?suggest=main` | `{ saved: [...], places: [...] }` (at most 5 of each; `saved` = in the database, `places` = from the map API) |
 
-**`customerdata`** (POST, JSON body)
+**`customerdata`** (POST, JSON body). Every request needs `token`: the Cognito access token from logging in. Missing or expired tokens get `401`. The user's email always comes from the token, never from the body.
 
 | `action` | Body | Response |
 |---|---|---|
-| `signup` | `name`, `email`, `home_city` | the new user |
-| `login` | `email` | the user, with their `airbnbs` (reservations) |
-| `add_airbnb` | `user_id`, `address` | updated `airbnbs`; `409 Already reserved` if someone else has it |
-| `remove_airbnb` | `user_id`, `address` | updated `airbnbs` |
+| `signup` | `token`, `name`, `home_city` | the new user (or the existing one if the email is already in `users`) |
+| `login` | `token` | the user, with their `airbnbs` (reservations) |
+| `add_airbnb` | `token`, `address` | updated `airbnbs`; `409 Already reserved` if someone else has it |
+| `remove_airbnb` | `token`, `address` | updated `airbnbs` |
 
 ## Setup notes
+
+**Cognito user pool** (Cognito console → Create user pool)
+
+| Setting | Value |
+|---|---|
+| Application type | Single-page application (SPA), so the app client has **no client secret** |
+| Sign-in option | Email |
+| Required attributes | `email`, `name` |
+| Self-registration | on, with email verification (Cognito sends the codes) |
+| App client auth flows | `ALLOW_USER_PASSWORD_AUTH` and `ALLOW_REFRESH_TOKEN_AUTH` |
+
+Put the app client ID in `COGNITO_CLIENT_ID` at the top of `account.js`, and the user pool ID (like `us-east-1_AbC123xyz`) in the `customerdata` Lambda's `USER_POOL_ID` environment variable.
 
 **`airbnb-search` Lambda**
 
@@ -72,8 +85,8 @@ Addresses are looked up with Photon, which is free and needs no key. If `GOOGLE_
 
 | Setting | Value |
 |---|---|
-| Environment variables | `DB_HOST` (Aurora cluster endpoint), optional `DB_USER`, `DB_NAME`, `PROPERTIES_TABLE` |
-| Permissions | `rds-db:connect` on the database user, plus `GetItem` and `UpdateItem` on `airbnb-properties` |
+| Environment variables | `DB_HOST` (Aurora cluster endpoint), `USER_POOL_ID` (Cognito), optional `DB_USER`, `DB_NAME`, `PROPERTIES_TABLE` |
+| Permissions | `rds-db:connect` on the database user, plus `GetItem` and `UpdateItem` on `airbnb-properties` (checking a Cognito token with `GetUser` needs no extra permission) |
 | Library | needs `pg8000` (see `requirements.txt`), attached as a Lambda layer |
 | Timeout | 30s, because Aurora can take about 15s to wake up after pausing |
 

@@ -1,9 +1,14 @@
 // account.js: log in, create an account, show the user's info, log out.
-// It talks to the "customerdata" Lambda, which looks users up in the
-// Aurora database and sends back their info.
+// Passwords are handled by Cognito (the user pool), never by our own code.
+// Once Cognito says the password is right it gives us a token, and we send
+// that token to the "customerdata" Lambda, which looks the user up in Aurora.
 
 // Web address of the customerdata Lambda
 const ACCOUNT_URL = "https://ihl3rckvuaz5qehskeh2btpvhu0yxfeh.lambda-url.us-east-1.on.aws/";
+
+// Cognito user pool settings (Cognito console -> User pools -> App clients)
+const COGNITO_REGION = "us-east-1";
+const COGNITO_CLIENT_ID = "PASTE_YOUR_APP_CLIENT_ID_HERE";
 
 // Key the logged-in user is saved under in the browser
 const USER_KEY = "user";
@@ -13,19 +18,61 @@ const authCard = document.getElementById("authCard");
 const profileCard = document.getElementById("profileCard");
 const loginForm = document.getElementById("loginForm");
 const signupForm = document.getElementById("signupForm");
+const confirmForm = document.getElementById("confirmForm");
 const authMsg = document.getElementById("authMsg");
 
-// Send a request to the Lambda, e.g. { action: "login", email: "..." }
+// Send a request to the Lambda, e.g. { action: "login", token: "..." }
+// The login token gets added to every request so the Lambda knows who you are
 async function accountApi(body) {
+  const token = body.token || loadUser()?.token;
   const res = await fetch(ACCOUNT_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ ...body, token }),
   });
   const data = await res.json();
+  if (res.status === 401 && loadUser()) {
+    // token ran out (they last 1 hour), so log out and ask for the password again
+    saveUser(null);
+    render();
+    authMsg.textContent = "Your login expired, please log in again.";
+  }
   if (!res.ok) throw new Error(data.error || "Something went wrong");
   return data; // the user: { user_id, name, email, home_city, member_since }
 }
+
+// --- Cognito ---
+// Talks to Cognito's API directly with fetch, so no extra library is needed.
+// action = "SignUp", "ConfirmSignUp", "InitiateAuth" ...
+async function cognito(action, params) {
+  const res = await fetch(`https://cognito-idp.${COGNITO_REGION}.amazonaws.com/`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-amz-json-1.1",
+      "X-Amz-Target": "AWSCognitoIdentityProviderService." + action,
+    },
+    body: JSON.stringify({ ClientId: COGNITO_CLIENT_ID, ...params }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    const err = new Error(data.message || "Login service error");
+    err.code = (data.__type || "").split("#").pop(); // e.g. "NotAuthorizedException"
+    throw err;
+  }
+  return data;
+}
+
+// email + password -> access token
+async function getToken(email, password) {
+  const data = await cognito("InitiateAuth", {
+    AuthFlow: "USER_PASSWORD_AUTH",
+    AuthParameters: { USERNAME: email, PASSWORD: password },
+  });
+  return data.AuthenticationResult.AccessToken;
+}
+
+// the account that's waiting for its email code (between step 1 and 2)
+let pending = null;
 
 // --- Remember who's logged in (stays after reloading the page) ---
 function loadUser() {
@@ -151,7 +198,7 @@ function render() {
 
 // Show the Log in or Create account form
 function showForm(form) {
-  [loginForm, signupForm].forEach(f => { f.hidden = f !== form; });
+  [loginForm, signupForm, confirmForm].forEach(f => { f.hidden = f !== form; });
   document.querySelectorAll(".tab").forEach(t => {
     t.classList.toggle("active", t.dataset.tab + "Form" === form.id);
   });
@@ -162,46 +209,104 @@ document.querySelectorAll(".tab").forEach(tab => {
   tab.addEventListener("click", () => showForm(document.getElementById(tab.dataset.tab + "Form")));
 });
 
-// After the Lambda sends back a user: remember them and show their info
-function logIn(user) {
-  saveUser(user);
-  loginForm.reset();
-  signupForm.reset();
+// After the Lambda sends back a user: remember them (and their token) and show their info
+function logIn(user, token) {
+  saveUser({ ...user, token });
+  [loginForm, signupForm, confirmForm].forEach(f => f.reset());
   authMsg.textContent = "";
   render();
 }
 
-// 1. Log in: look the email up in the database
+// Show the "enter your code" form
+function showConfirm(email, msg) {
+  showForm(confirmForm);
+  document.getElementById("confirmEmail").textContent = email;
+  if (msg) authMsg.textContent = msg;
+}
+
+// 1. Log in: Cognito checks the password, then the Lambda loads the profile
 loginForm.addEventListener("submit", async e => {
   e.preventDefault();
+  const email = document.getElementById("loginEmail").value.trim().toLowerCase();
+  const password = document.getElementById("loginPassword").value;
   authMsg.textContent = "Logging in..."; // the database can take a few seconds to wake up
   try {
-    logIn(await accountApi({
-      action: "login",
-      email: document.getElementById("loginEmail").value,
-    }));
+    const token = await getToken(email, password);
+    logIn(await accountApi({ action: "login", token }), token);
   } catch (err) {
-    authMsg.textContent = err.message;
+    if (err.code === "UserNotConfirmedException") {
+      // made an account but never typed the code in
+      pending = { email, password };
+      await cognito("ResendConfirmationCode", { Username: email }).catch(() => {});
+      showConfirm(email, "Confirm your email first, we just sent you a new code.");
+    } else if (err.code === "NotAuthorizedException" || err.code === "UserNotFoundException") {
+      authMsg.textContent = "Wrong email or password";
+    } else {
+      authMsg.textContent = err.message;
+    }
   }
 });
 
-// 2. Create account: add a new row to the users table
+// 2. Create account, step 1: make the Cognito user (Cognito emails a code)
 signupForm.addEventListener("submit", async e => {
   e.preventDefault();
+  pending = {
+    name: document.getElementById("signupName").value.trim(),
+    email: document.getElementById("signupEmail").value.trim().toLowerCase(),
+    home_city: document.getElementById("signupCity").value.trim(),
+    password: document.getElementById("signupPassword").value,
+  };
   authMsg.textContent = "Creating account...";
   try {
-    logIn(await accountApi({
+    await cognito("SignUp", {
+      Username: pending.email,
+      Password: pending.password,
+      UserAttributes: [
+        { Name: "email", Value: pending.email },
+        { Name: "name", Value: pending.name },
+      ],
+    });
+    showConfirm(pending.email);
+  } catch (err) {
+    // e.g. "Password did not conform with policy: ..." comes straight from Cognito
+    authMsg.textContent = err.message;
+  }
+});
+
+// 2b. Create account, step 2: the code from the email, then add them to the users table
+confirmForm.addEventListener("submit", async e => {
+  e.preventDefault();
+  authMsg.textContent = "Checking code...";
+  try {
+    await cognito("ConfirmSignUp", {
+      Username: pending.email,
+      ConfirmationCode: document.getElementById("confirmCode").value.trim(),
+    });
+    const token = await getToken(pending.email, pending.password);
+    const user = await accountApi({
       action: "signup",
-      name: document.getElementById("signupName").value,
-      email: document.getElementById("signupEmail").value,
-      home_city: document.getElementById("signupCity").value,
-    }));
+      token,
+      name: pending.name,          // undefined if they came from the log in form,
+      home_city: pending.home_city, // then the Lambda uses the name saved in Cognito
+    });
+    pending = null;
+    logIn(user, token);
+  } catch (err) {
+    authMsg.textContent = err.code === "CodeMismatchException" ? "That code isn't right" : err.message;
+  }
+});
+
+document.getElementById("resendBtn").addEventListener("click", async () => {
+  if (!pending) return;
+  try {
+    await cognito("ResendConfirmationCode", { Username: pending.email });
+    authMsg.textContent = "Sent a new code.";
   } catch (err) {
     authMsg.textContent = err.message;
   }
 });
 
-// 3. Log out: forget the user and go back to the log in form
+// 3. Log out: forget the user (and the token) and go back to the log in form
 document.getElementById("logoutBtn").addEventListener("click", () => {
   saveUser(null);
   showForm(loginForm);

@@ -277,3 +277,16 @@ body {
 }
 
 .airbnb-list .empty { color: #717171; font-size: 14px; }
+
+/* Cognito login bits */
+.field .hint { display: block; margin-top: 4px; font-size: 12px; color: #717171; }
+.link-btn {
+  display: block;
+  margin: 12px auto 0;
+  background: none;
+  border: none;
+  color: #222;
+  text-decoration: underline;
+  font-size: 14px;
+  cursor: pointer;
+}
