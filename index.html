@@ -25,6 +25,12 @@
   <!-- Search results get filled in here by searchbar.js -->
   <div id="results"></div>
 
+  <!-- Trending: most searched places, counted in DynamoDB (searchbar.js) -->
+  <section class="trending" id="trending" hidden>
+    <h3>Trending searches</h3>
+    <div id="trendingList" class="chips"></div>
+  </section>
+
   <!-- Log in / create account card (shown when logged out), made to work by account.js -->
   <section class="auth" id="authCard">
     <div class="tabs">
@@ -106,12 +112,14 @@
     <!-- Airbnbs this user reserved from the search results -->
     <h3 class="section-title">My reservations</h3>
     <ul id="profileAirbnbs" class="airbnb-list"></ul>
+    <p class="email-note">We email you when you reserve, unreserve, or get a place off a waitlist.
+      Click "Confirm subscription" in the first email from AWS to turn this on.</p>
 
     <button type="button" id="logoutBtn" class="save">Log out</button>
   </section>
 
   <!-- Version number: bump this when you release changes -->
-  <footer class="version">v1.1.0</footer>
+  <footer class="version">v1.2.0</footer>
 
 </body>
 </html>

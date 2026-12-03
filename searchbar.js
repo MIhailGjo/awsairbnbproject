@@ -56,6 +56,33 @@ document.addEventListener("click", e => {
   if (!e.target.closest(".search-wrap")) list.innerHTML = "";
 });
 
+// --- Trending searches ---
+// Every search adds 1 to searchCount in DynamoDB.
+// This shows the top 5; clicking one searches it.
+async function loadTrending() {
+  try {
+    const res = await fetch(SEARCH_URL + "?trending=1");
+    const data = await res.json();
+    const top = data.trending || [];
+    document.getElementById("trending").hidden = top.length === 0;
+    document.getElementById("trendingList").innerHTML = top.map(t =>
+      `<button type="button" class="chip" data-addr="${esc(t.formattedAddress)}">
+        ${esc(t.formattedAddress)} <span>${esc(t.searchCount)} searches</span>
+      </button>`).join("");
+  } catch (err) {
+    console.log("trending failed", err); // just leave the box hidden
+  }
+}
+
+document.getElementById("trendingList").addEventListener("click", e => {
+  const chip = e.target.closest(".chip");
+  if (!chip) return;
+  input.value = chip.dataset.addr;
+  document.getElementById("searchBtn").click();
+});
+
+loadTrending();
+
 // Run this code every time the Search button is clicked
 document.getElementById("searchBtn").addEventListener("click", async () => {
   list.innerHTML = ""; // close the dropdown when searching
@@ -82,6 +109,7 @@ document.getElementById("searchBtn").addEventListener("click", async () => {
       <div id="addAirbnb" class="add-airbnb"></div>`;
     // "Reserve" button (account.js decides what to show)
     showAddButton(data.address, data.reserved);
+    loadTrending(); // the count just went up
   } catch (err) {
     // 6. Network problem (offline, Lambda down, CORS blocked, ...)
     out.textContent = "Something went wrong";

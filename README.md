@@ -14,6 +14,9 @@ A small Airbnb-style site built on AWS. You can search an address to see rental 
 - **Suggestions while typing:** shows up to 5 saved addresses that match what you've typed (in cyan), plus up to 5 real addresses from the map API (in green), with places near Washington, DC listed first.
 - **Accounts with passwords (Amazon Cognito):** create an account with a password, confirm it with the code Cognito emails you, then log in with email + password. Cognito stores and checks the passwords; our Lambda only gets a token and asks Cognito who it belongs to. Your profile is loaded from the database.
 - **Reservations:** reserve a property from the search results. A property can be reserved by only one user at a time, and you can unreserve it from your profile.
+- **Email notifications (Amazon SNS):** you get an email when you reserve, unreserve, or get a place off the waitlist. Every user is subscribed to one SNS topic with a filter policy on their own email, so they only get their own emails.
+- **Waitlist (Amazon SQS):** if a place is taken you can join its waitlist. When the person who has it unreserves, a message goes into an SQS queue; the queue runs the `customerdata` Lambda, which gives the place to the next person in line and emails them.
+- **Trending searches:** every search adds 1 to the property's `searchCount` in DynamoDB, and the page shows the 5 most searched places.
 
 ## How it's built
 <img width="1568" height="767" alt="image" src="https://github.com/user-attachments/assets/71fb041a-9651-45c2-ac7e-4c817ff9b688" />
@@ -21,6 +24,8 @@ A small Airbnb-style site built on AWS. You can search an address to see rental 
 
 - **Frontend:** plain HTML, CSS and JavaScript, with no build step.
 - **Login:** an Amazon Cognito user pool. The page calls Cognito's API directly (no library, no build step).
+- **Emails:** SNS topic `airbnb-emails` (email subscriptions with filter policies).
+- **Waitlist:** SQS queue `airbnb-waitlist`, which triggers `customerdata`.
 - **Backend:** two Python Lambda functions, each called through its own function URL.
 - **Databases:**
   - DynamoDB for properties and the search log, on provisioned capacity sized to stay within the free tier
@@ -47,6 +52,7 @@ A small Airbnb-style site built on AWS. You can search an address to see rental 
 |---|---|
 | `?address=123 Main St` | `{ formattedAddress, pricePerNight, beds, baths, cached, reserved, ... }` |
 | `?suggest=main` | `{ saved: [...], places: [...] }` (at most 5 of each; `saved` = in the database, `places` = from the map API) |
+| `?trending=1` | `{ trending: [{ formattedAddress, searchCount }] }` (top 5) |
 
 **`customerdata`** (POST, JSON body). Every request needs `token`: the Cognito access token from logging in. Missing or expired tokens get `401`. The user's email always comes from the token, never from the body.
 
@@ -55,7 +61,8 @@ A small Airbnb-style site built on AWS. You can search an address to see rental 
 | `signup` | `token`, `name`, `home_city` | the new user (or the existing one if the email is already in `users`) |
 | `login` | `token` | the user, with their `airbnbs` (reservations) |
 | `add_airbnb` | `token`, `address` | updated `airbnbs`; `409 Already reserved` if someone else has it |
-| `remove_airbnb` | `token`, `address` | updated `airbnbs` |
+| `remove_airbnb` | `token`, `address` | updated `airbnbs` (and queues a waitlist handoff if anyone is waiting) |
+| `join_waitlist` | `token`, `address` | `{ position }`; `409` if you're already in line |
 
 ## Setup notes
 
@@ -85,7 +92,8 @@ Addresses are looked up with Photon, which is free and needs no key. If `GOOGLE_
 
 | Setting | Value |
 |---|---|
-| Environment variables | `DB_HOST` (Aurora cluster endpoint), `USER_POOL_ID` (Cognito), optional `DB_USER`, `DB_NAME`, `PROPERTIES_TABLE` |
+| Environment variables | `DB_HOST` (Aurora cluster endpoint), `USER_POOL_ID` (Cognito), `SNS_TOPIC_ARN`, `WAITLIST_QUEUE_URL`, optional `DB_USER`, `DB_NAME`, `PROPERTIES_TABLE` |
+| SNS / SQS | `sns:Subscribe`, `sns:Publish`, `sns:ListSubscriptionsByTopic` on the topic; `sqs:SendMessage` on the queue, plus the `AWSLambdaSQSQueueExecutionRole` policy; trigger: the queue (visibility timeout 60s, longer than the Lambda's 30s) |
 | Permissions | `rds-db:connect` on the database user, plus `GetItem` and `UpdateItem` on `airbnb-properties` (checking a Cognito token with `GetUser` needs no extra permission) |
 | Library | needs `pg8000` (see `requirements.txt`), attached as a Lambda layer |
 | Timeout | 30s, because Aurora can take about 15s to wake up after pausing |

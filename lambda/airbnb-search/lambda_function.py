@@ -3,6 +3,8 @@
 # map API (Photon / OpenStreetMap, or Google Maps if a key is set), saves the
 # address details plus made-up rental info, and returns it. Every search stamps lastCalled on the item
 # and is also written as its own row in the search log table.
+# Every search also adds 1 to searchCount on the property; ?trending=1 returns
+# the most searched places (the "Trending searches" box on the page).
 
 # --- Imports: tools this code borrows from Python and AWS ---
 import json                              # turn Python data into JSON text and back
@@ -169,6 +171,22 @@ def log_search(raw, now, result):
         print("search log failed:", err)
 
 
+def trending(limit=5):
+    """The most searched saved places, most first."""
+    items, args = [], {
+        "FilterExpression": "attribute_exists(searchCount)",
+        "ProjectionExpression": "formattedAddress, searchCount",
+    }
+    while True:
+        page = table.scan(**args)
+        items += page.get("Items", [])
+        if "LastEvaluatedKey" not in page:
+            break
+        args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+    items.sort(key=lambda i: i["searchCount"], reverse=True)
+    return items[:limit]
+
+
 # DynamoDB is capped (provisioned capacity) to stay in the free tier;
 # when it's over the cap it sends back one of these instead of charging more
 THROTTLED = ("ProvisionedThroughputExceededException", "ThrottlingException")
@@ -191,6 +209,10 @@ def handle(event):
     or ?suggest=main for the typing dropdown
     """
     params = event.get("queryStringParameters") or {}
+
+    # Trending box on the page: ?trending=1
+    if params.get("trending"):
+        return respond(200, {"trending": trending()})
 
     # 0. Typing dropdown: ?suggest=...
     #    saved  = addresses already in our database (shown in cyan)
@@ -224,16 +246,19 @@ def handle(event):
     # 2. Already in the database? Return the saved copy
     hit = table.get_item(Key={"address": key}).get("Item")
     if hit:
-        # remember when this address was last searched
+        # remember when this address was last searched, and count it for Trending
         table.update_item(
             Key={"address": key},
-            UpdateExpression="SET lastCalled = :now",
-            ExpressionAttributeValues={":now": now},
+            UpdateExpression="SET lastCalled = :now ADD searchCount :one",
+            ExpressionAttributeValues={":now": now, ":one": 1},
         )
         hit["lastCalled"] = now
         hit["cached"] = True  # tells the page this came from the database
-        # addedBy = emails of who reserved it; only tell the page yes/no
-        hit["reserved"] = bool(hit.pop("addedBy", None))
+        # addedBy = emails of who reserved it; only tell the page yes/no.
+        # a place with a waitlist counts as taken too (it's about to go to the next person)
+        waiting = hit.pop("waitlist", None) or []
+        hit["reserved"] = bool(hit.pop("addedBy", None)) or bool(waiting)
+        hit["waitlistCount"] = len(waiting)
         log_search(raw, now, "cached")
         return respond(200, hit)
 
@@ -261,6 +286,7 @@ def handle(event):
         "beds": random.randint(1, 5),
         "baths": random.choice([1, 1, 2, 2, 3]),
         "lastCalled": now,
+        "searchCount": 1,  # first search
     }
 
     # 5. Save it to DynamoDB so the next search finds it

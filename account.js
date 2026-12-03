@@ -143,7 +143,7 @@ let shownAddress = null;   // the address of the search result on screen
 let shownReserved = false; // whether the search said it's reserved
 
 // Show the right button for this address:
-// "Reserve", "✓ Reserved" (yours), or "Already reserved" (someone else's)
+// "Reserve", "✓ Reserved" (yours), or "Join waitlist" (someone else's)
 function showAddButton(address, reserved = shownReserved) {
   shownAddress = address;
   shownReserved = reserved;
@@ -155,13 +155,32 @@ function showAddButton(address, reserved = shownReserved) {
 
   if (mine) {
     box.innerHTML = '<button type="button" class="save" disabled>✓ Reserved by you</button>';
+  } else if (reserved && !user) {
+    box.innerHTML = "<small>Already reserved. Log in to join the waitlist.</small>";
   } else if (reserved) {
-    box.innerHTML = '<button type="button" class="save" disabled>Already reserved</button>';
+    box.innerHTML = `<small>Someone already reserved this one.</small>
+      <button type="button" class="btn-outline" id="waitlistBtn">Join waitlist</button>`;
+    document.getElementById("waitlistBtn").addEventListener("click", () => joinWaitlist(address));
   } else if (!user) {
     box.innerHTML = "<small>Log in to reserve this Airbnb.</small>";
   } else {
     box.innerHTML = '<button type="button" class="save" id="addAirbnbBtn">Reserve</button>';
     document.getElementById("addAirbnbBtn").addEventListener("click", () => reserve(user, address));
+  }
+}
+
+// Join waitlist: the Lambda adds your email to the line in DynamoDB.
+// When the person who has it unreserves, SQS gives it to the next one in line (and SNS emails them)
+async function joinWaitlist(address) {
+  const btn = document.getElementById("waitlistBtn");
+  btn.disabled = true;
+  btn.textContent = "Joining...";
+  try {
+    const { position } = await accountApi({ action: "join_waitlist", address });
+    document.getElementById("addAirbnb").innerHTML =
+      `<small>You're #${position} on the waitlist. We'll email you if it opens up.</small>`;
+  } catch (err) {
+    document.getElementById("addAirbnb").innerHTML = `<small class="add-error">${esc(err.message)}</small>`;
   }
 }
 
@@ -278,10 +297,15 @@ confirmForm.addEventListener("submit", async e => {
   e.preventDefault();
   authMsg.textContent = "Checking code...";
   try {
-    await cognito("ConfirmSignUp", {
-      Username: pending.email,
-      ConfirmationCode: document.getElementById("confirmCode").value.trim(),
-    });
+    // skip this if the code already worked once and only the next part failed
+    // (Cognito won't take the same code twice)
+    if (!pending.confirmed) {
+      await cognito("ConfirmSignUp", {
+        Username: pending.email,
+        ConfirmationCode: document.getElementById("confirmCode").value.trim(),
+      });
+      pending.confirmed = true;
+    }
     const token = await getToken(pending.email, pending.password);
     const user = await accountApi({
       action: "signup",
@@ -292,7 +316,9 @@ confirmForm.addEventListener("submit", async e => {
     pending = null;
     logIn(user, token);
   } catch (err) {
-    authMsg.textContent = err.code === "CodeMismatchException" ? "That code isn't right" : err.message;
+    if (err.code === "CodeMismatchException") authMsg.textContent = "That code isn't right";
+    else if (err.code === "ExpiredCodeException") authMsg.textContent = "That code expired, click Send a new code";
+    else authMsg.textContent = err.message;
   }
 });
 

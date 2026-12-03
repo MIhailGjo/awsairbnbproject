@@ -8,6 +8,12 @@
 # "add_airbnb" reserves a searched Airbnb for the user (Aurora user_airbnbs table)
 # and marks the property in DynamoDB as reserved; only one user can have it.
 # "remove_airbnb" unreserves it again.
+# "join_waitlist" gets in line for an Airbnb someone else has.
+#
+# New in the final project:
+#  - SNS: emails the user when they reserve / unreserve / get a place off the waitlist
+#  - SQS: when someone unreserves a place that has a waitlist, a message goes in the
+#    queue; SQS then runs this same Lambda, which gives the place to the next person
 
 import base64
 import json
@@ -35,6 +41,13 @@ properties = boto3.resource("dynamodb").Table(os.environ.get("PROPERTIES_TABLE",
 # Cognito user pool that the website logs into (e.g. us-east-1_AbC123xyz)
 USER_POOL_ID = os.environ["USER_POOL_ID"]
 cognito = boto3.client("cognito-idp")
+
+# SNS topic for the emails and SQS queue for the waitlist.
+# If they aren't set the site still works, just without emails / waitlist handoff
+TOPIC_ARN = os.environ.get("SNS_TOPIC_ARN")
+QUEUE_URL = os.environ.get("WAITLIST_QUEUE_URL")
+sns = boto3.client("sns")
+sqs = boto3.client("sqs")
 
 rds = boto3.client("rds")
 _conn = None  # reused between calls while the Lambda stays warm
@@ -75,6 +88,9 @@ THROTTLED = ("ProvisionedThroughputExceededException", "ThrottlingException")
 
 def lambda_handler(event, context):
     """Runs every request; if DynamoDB is over its cap, say "busy" instead of crashing."""
+    # messages from the SQS waitlist queue come in as "Records", not a web request
+    if "Records" in event:
+        return handle_queue(event)
     try:
         return handle(event)
     except ClientError as err:
@@ -93,8 +109,9 @@ def handle(event):
     path = (event.get("rawPath") or event.get("path") or "").rstrip("/").lower()
     action = (body.get("action") or path.rsplit("/", 1)[-1]).lower()
 
-    if action not in ("signup", "register", "login", "add_airbnb", "remove_airbnb"):
-        return response(400, {"error": 'Unknown action. Use "signup", "login", "add_airbnb" or "remove_airbnb".'})
+    if action not in ("signup", "register", "login", "add_airbnb", "remove_airbnb", "join_waitlist"):
+        return response(400, {"error": 'Unknown action. Use "signup", "login", "add_airbnb", '
+                                       '"remove_airbnb" or "join_waitlist".'})
 
     # every action needs a good Cognito token
     me = who_is(body.get("token"))
@@ -107,6 +124,8 @@ def handle(event):
         return login(me)
     if action == "add_airbnb":
         return add_airbnb(body, me)
+    if action == "join_waitlist":
+        return join_waitlist(body, me)
     return remove_airbnb(body, me)
 
 
@@ -161,6 +180,7 @@ def login(me):
     user = find_user(me["email"])
     if user is None:
         return signup({}, me)
+    subscribe_email(user["email"].lower())  # older accounts never got signed up for emails
     user["airbnbs"] = user_airbnbs(user["user_id"])
     return response(200, user)
 
@@ -179,6 +199,11 @@ def add_airbnb(body, me):
     user = find_user(me["email"])
     if user is None:
         return response(404, {"error": "No such user"})
+    return reserve_for(user, address)
+
+
+def reserve_for(user, address, from_waitlist=False):
+    """Steps 2-4 of reserving. Also used by the waitlist (from_waitlist=True)."""
     user_id = user["user_id"]
     email = user["email"]
 
@@ -189,16 +214,22 @@ def add_airbnb(body, me):
 
     # 3. mark it reserved in DynamoDB, but only if nobody else has it
     #    (the check and the write happen together, so two people can't both get it)
+    cond = "(attribute_not_exists(addedBy) OR contains(addedBy, :email))"
+    values = {
+        ":user": {email},  # addedBy is a set of emails
+        ":email": email,
+        ":now": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    if not from_waitlist:
+        # people on the waitlist go first, no cutting the line
+        cond += " AND (attribute_not_exists(waitlist) OR size(waitlist) = :zero)"
+        values[":zero"] = 0
     try:
         properties.update_item(
             Key={"address": address},
             UpdateExpression="ADD addedBy :user SET lastAddedAt = :now",
-            ConditionExpression="attribute_not_exists(addedBy) OR contains(addedBy, :email)",
-            ExpressionAttributeValues={
-                ":user": {email},  # addedBy is a set of emails
-                ":email": email,
-                ":now": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            },
+            ConditionExpression=cond,
+            ExpressionAttributeValues=values,
         )
     except properties.meta.client.exceptions.ConditionalCheckFailedException:
         return response(409, {"error": "Already reserved"})
@@ -215,6 +246,14 @@ def add_airbnb(body, me):
     if not added:
         return response(409, {"error": "You already reserved this Airbnb"})
 
+    place = prop.get("formattedAddress") or address
+    if from_waitlist:
+        notify(email, "Good news: you got it off the waitlist!",
+               f"{place} just opened up, and since you were next in line it's now reserved for you "
+               f"(${int(prop.get('pricePerNight', 0))} / night). Log in to see it in My reservations.")
+    else:
+        notify(email, "Reservation confirmed",
+               f"You reserved {place} for ${int(prop.get('pricePerNight', 0))} / night.")
     return response(200, {"airbnbs": user_airbnbs(user_id)})
 
 
@@ -242,13 +281,123 @@ def remove_airbnb(body, me):
         return response(404, {"error": "You haven't reserved this Airbnb"})
 
     # 2. free it up in DynamoDB (removing the last email deletes addedBy)
-    properties.update_item(
+    after = properties.update_item(
         Key={"address": address},
         UpdateExpression="DELETE addedBy :user",
         ExpressionAttributeValues={":user": {user["email"]}},
-    )
+        ReturnValues="ALL_NEW",
+    ).get("Attributes", {})
 
+    # 3. someone waiting for it? put a message in the SQS queue,
+    #    the queue runs handle_queue() which hands it to the next person
+    if after.get("waitlist") and QUEUE_URL:
+        sqs.send_message(QueueUrl=QUEUE_URL, MessageBody=json.dumps({"address": address}))
+
+    notify(user["email"], "Reservation cancelled",
+           f"You unreserved {after.get('formattedAddress') or address}.")
     return response(200, {"airbnbs": user_airbnbs(user_id)})
+
+
+def join_waitlist(body, me):
+    """Get in line for an Airbnb someone else has reserved.
+    The waitlist is a list of emails on the property in DynamoDB, first = next in line."""
+    address = (body.get("address") or "").strip().lower()
+    if not address:
+        return response(400, {"error": "address is required"})
+    user = find_user(me["email"])
+    if user is None:
+        return response(404, {"error": "No such user"})
+    email = user["email"]
+
+    try:
+        res = properties.update_item(
+            Key={"address": address},
+            UpdateExpression="SET waitlist = list_append(if_not_exists(waitlist, :empty), :me)",
+            # must be a real property, and you can't be in line twice or wait for your own
+            ConditionExpression="attribute_exists(address) AND NOT contains(waitlist, :email) "
+                                "AND NOT contains(addedBy, :email)",
+            ExpressionAttributeValues={":empty": [], ":me": [email], ":email": email},
+            ReturnValues="UPDATED_NEW",
+        )
+    except properties.meta.client.exceptions.ConditionalCheckFailedException:
+        return response(409, {"error": "You're already on the waitlist (or it's already yours)"})
+
+    position = len(res["Attributes"]["waitlist"])
+    return response(200, {"position": position})
+
+
+# ---------- SQS: hand freed places to the waitlist ----------
+
+def handle_queue(event):
+    """SQS calls this with a batch of messages like {"address": "..."}.
+    If something here crashes, SQS keeps the message and tries again later."""
+    for rec in event["Records"]:
+        address = json.loads(rec["body"])["address"]
+        print("waitlist: place freed up:", address)
+        give_to_next(address)
+    return {"ok": True}
+
+
+def give_to_next(address):
+    """Take the first email off the waitlist and reserve the place for them."""
+    while True:
+        prop = properties.get_item(Key={"address": address}, ConsistentRead=True).get("Item") or {}
+        line = prop.get("waitlist") or []
+        if not line or prop.get("addedBy"):
+            return  # nobody waiting, or someone already has it again
+
+        nxt = line[0]
+        try:
+            # remove them from the front, only if they're still first
+            # (so two copies of this running at once can't both take the same person)
+            properties.update_item(
+                Key={"address": address},
+                UpdateExpression="REMOVE waitlist[0]",
+                ConditionExpression="waitlist[0] = :e",
+                ExpressionAttributeValues={":e": nxt},
+            )
+        except properties.meta.client.exceptions.ConditionalCheckFailedException:
+            continue  # list changed, read it again
+
+        user = find_user(nxt)
+        if user and reserve_for(user, address, from_waitlist=True)["statusCode"] == 200:
+            print("waitlist: gave", address, "to", nxt)
+            return
+        # that person couldn't get it (account gone etc.), loop and try the next one
+
+
+# ---------- SNS: emails ----------
+
+def subscribe_email(email):
+    """Sign this email up for our emails. AWS first sends them a "Confirm subscription"
+    email; once they click it they get emails, but only their own because of the filter."""
+    if not TOPIC_ARN:
+        return
+    try:
+        # already signed up (or waiting for them to click confirm)? then don't resend
+        pages = sns.get_paginator("list_subscriptions_by_topic").paginate(TopicArn=TOPIC_ARN)
+        for page in pages:
+            if any(sub["Endpoint"].lower() == email for sub in page["Subscriptions"]):
+                return
+        sns.subscribe(
+            TopicArn=TOPIC_ARN, Protocol="email", Endpoint=email,
+            Attributes={"FilterPolicy": json.dumps({"email": [email]})},
+        )
+    except ClientError as err:
+        print("sns subscribe failed:", err)  # never break signup over this
+
+
+def notify(email, subject, text):
+    """Email one user through SNS (the filter policy makes sure only they get it)."""
+    if not TOPIC_ARN:
+        return
+    try:
+        sns.publish(
+            TopicArn=TOPIC_ARN, Subject=subject[:100], Message=text,
+            MessageAttributes={"email": {"DataType": "String", "StringValue": email}},
+        )
+    except ClientError as err:
+        print("sns publish failed:", err)
 
 
 def signup(body, me):
@@ -260,6 +409,7 @@ def signup(body, me):
 
     # already in the table (e.g. an account from before passwords were added): just log in
     existing = find_user(email)
+    subscribe_email(email)
     if existing:
         existing["airbnbs"] = user_airbnbs(existing["user_id"])
         return response(200, existing)
