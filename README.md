@@ -102,4 +102,4 @@ Addresses are looked up with Photon, which is free and needs no key. If `GOOGLE_
 
 **Website:** the site URLs are set at the top of `searchbar.js` (`SEARCH_URL`) and `account.js` (`ACCOUNT_URL`). Both function URLs need CORS that allows your site's origin, and `customerdata` must also allow POST and the `content-type` header.
 
-**Deploy the site:** run `./deploy.sh`, then start a deploy in Amplify.
+**Deploy:** run `./deploy.sh` (website to S3 + both Lambdas; `./deploy.sh site` or `./deploy.sh lambdas` for just one), then start a deploy in Amplify.
